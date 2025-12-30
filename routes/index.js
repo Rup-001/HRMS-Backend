@@ -14,6 +14,8 @@ const companyRoutes = require('./companyRoutes')
 const documentRoutes = require('./documentRoutes')
 const departmentRoutes = require('./departmentRoutes');
 const designationRoutes = require('./designationRoutes');
+const shiftManagementRoutes = require('./shiftManagementRoutes');
+const activityLogRoutes = require('./activityLogRoutes');
 
 router.use('/employees', employeeRoutes);
 router.use('/auth', authRoutes);
@@ -28,6 +30,8 @@ router.use('/company', authenticate('jwt', { session: false }), companyRoutes);
 router.use('/documents', authenticate('jwt', { session: false }), documentRoutes);
 router.use('/departments', authenticate('jwt', { session: false }), departmentRoutes);
 router.use('/designations', authenticate('jwt', { session: false }), designationRoutes);
+router.use('/shift-management', authenticate('jwt', { session: false }), shiftManagementRoutes);
+router.use('/activity-logs', authenticate('jwt', { session: false }), activityLogRoutes);
 
 // router.use('/leave-entitlement', passport.authenticate('jwt', { session: false }), leaveEntitlementRoutes);
 // router.use('/leave-policy', passport.authenticate('jwt', { session: false }), leavePolicyRoutes);

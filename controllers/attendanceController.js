@@ -5,6 +5,7 @@ const moment = require('moment-timezone');
 const Employee = require('../models/employee');
 const HolidayCalendar = require('../models/holidayCalendar'); // Import HolidayCalendar model
 const LeaveRequest = require('../models/leaveRequest'); // Import LeaveRequest model
+const activityLogService = require('../services/activityLogService');
 
 exports.getAttendance = async (req, res) => {
   try {
@@ -643,8 +644,53 @@ exports.createAdjustmentRequest = async (req, res) => {
 
     await newRequest.save();
     res.status(201).json({ success: true, data: newRequest });
+
+    // Log adjustment request creation (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logActivity({
+        userId: userInfo.userId,
+        employeeId: req.user.employeeId,
+        companyId: req.user.companyId,
+        action: 'ADJUST_ATTENDANCE',
+        entityType: 'Attendance',
+        entityId: newRequest._id,
+        description: `Applied for attendance adjustment on ${timezone.formatDate(targetDate)}`,
+        ipAddress,
+        userAgent,
+        metadata: {
+          attendanceDate: targetDate,
+          originalCheckIn: originalCheckIn,
+          originalCheckOut: originalCheckOut,
+          proposedCheckIn: proposedCheckIn,
+          proposedCheckOut: proposedCheckOut,
+          reason: reason
+        },
+        status: 'SUCCESS'
+      }).catch(() => {});
+    }
+
   } catch (error) {
     console.error(`❌ Error creating attendance adjustment request: ${error.message}`);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'ADJUST_ATTENDANCE',
+        'Attendance',
+        'Failed to create attendance adjustment request',
+        error.message,
+        {
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
+    
     res.status(400).json({ success: false, error: error.message });
   }
 };
@@ -694,8 +740,59 @@ exports.managerReviewAdjustment = async (req, res) => {
 
     await request.save();
     res.status(200).json({ success: true, data: request });
+
+    // Log manager review (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      const adjustmentEmployee = await Employee.findById(request.employeeId).catch(() => null);
+      const action = status === 'approved' ? 'APPROVE_ATTENDANCE_ADJUSTMENT' : 'REJECT_ATTENDANCE_ADJUSTMENT';
+      const description = status === 'approved'
+        ? `Manager approved attendance adjustment for ${adjustmentEmployee?.fullName || request.employeeId} on ${timezone.formatDate(request.attendanceDate)}`
+        : `Manager denied attendance adjustment for ${adjustmentEmployee?.fullName || request.employeeId} on ${timezone.formatDate(request.attendanceDate)}`;
+      
+      activityLogService.logActivity({
+        userId: userInfo.userId,
+        employeeId: req.user.employeeId,
+        companyId: request.companyId,
+        action: action,
+        entityType: 'Attendance',
+        entityId: request._id,
+        description: description,
+        ipAddress,
+        userAgent,
+        metadata: {
+          requestId: request._id,
+          employeeId: request.employeeId,
+          attendanceDate: request.attendanceDate,
+          status: request.status,
+          managerComment: managerComment || null
+        },
+        status: 'SUCCESS'
+      }).catch(() => {});
+    }
+
   } catch (error) {
     console.error(`❌ Error reviewing adjustment request by manager: ${error.message}`);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'MANAGER_REVIEW_ADJUSTMENT',
+        'Attendance',
+        'Failed to review attendance adjustment',
+        error.message,
+        {
+          entityId: req.params.id,
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
+    
     res.status(400).json({ success: false, error: error.message });
   }
 };
@@ -757,8 +854,59 @@ exports.hrReviewAdjustment = async (req, res) => {
 
     await request.save();
     res.status(200).json({ success: true, data: request });
+
+    // Log HR review (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      const adjustmentEmployee = await Employee.findById(request.employeeId).catch(() => null);
+      const action = status === 'approved' ? 'APPROVE_ATTENDANCE_ADJUSTMENT' : 'REJECT_ATTENDANCE_ADJUSTMENT';
+      const description = status === 'approved'
+        ? `HR approved attendance adjustment for ${adjustmentEmployee?.fullName || request.employeeId} on ${timezone.formatDate(request.attendanceDate)}`
+        : `HR denied attendance adjustment for ${adjustmentEmployee?.fullName || request.employeeId} on ${timezone.formatDate(request.attendanceDate)}`;
+      
+      activityLogService.logActivity({
+        userId: userInfo.userId,
+        employeeId: req.user.employeeId,
+        companyId: request.companyId,
+        action: action,
+        entityType: 'Attendance',
+        entityId: request._id,
+        description: description,
+        ipAddress,
+        userAgent,
+        metadata: {
+          requestId: request._id,
+          employeeId: request.employeeId,
+          attendanceDate: request.attendanceDate,
+          status: request.status,
+          hrComment: hrComment || null
+        },
+        status: 'SUCCESS'
+      }).catch(() => {});
+    }
+
   } catch (error) {
     console.error(`❌ Error reviewing adjustment request by HR: ${error.message}`);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'HR_REVIEW_ADJUSTMENT',
+        'Attendance',
+        'Failed to review attendance adjustment',
+        error.message,
+        {
+          entityId: req.params.id,
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
+    
     res.status(400).json({ success: false, error: error.message });
   }
 };

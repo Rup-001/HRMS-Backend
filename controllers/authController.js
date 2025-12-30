@@ -8,6 +8,7 @@ const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
 const moment = require('moment-timezone');
 const crypto = require('crypto');
+const activityLogService = require('../services/activityLogService');
 
 const transporter = nodemailer.createTransport({
   host: 'smtp.zoho.com',
@@ -20,21 +21,33 @@ const transporter = nodemailer.createTransport({
 });
 
 exports.login = async (req, res) => {
+  let user = null;
+  const ipAddress = activityLogService.extractIpAddress(req);
+  const userAgent = activityLogService.extractUserAgent(req);
+  
   try {
     const { email, password } = req.body;
     console.log('login - Request body:', { email });
-    const user = await User.findOne({ email }).select('+password');
+    user = await User.findOne({ email }).select('+password');
     if (!user || !await user.comparePassword(password)) {
       console.log('login - Invalid credentials for email:', email);
+      // Log failed login attempt (non-blocking)
+      if (user) {
+        activityLogService.logLogin(user._id, ipAddress, userAgent, 'FAILED', 'Invalid credentials').catch(() => {});
+      }
       return res.status(401).json({ success: false, error: 'Invalid credentials' });
     }
     if (!user.isActive) {
       console.log('login - Account inactive for user:', user._id);
+      // Log failed login attempt (non-blocking)
+      activityLogService.logLogin(user._id, ipAddress, userAgent, 'FAILED', 'Account inactive').catch(() => {});
       return res.status(403).json({ success: false, error: 'Account inactive' });
     }
     const employee = await Employee.findOne({ _id: user.employeeId, employeeStatus: 'active' });
     if (!employee) {
       console.log('login - Employee not active for user:', user._id);
+      // Log failed login attempt (non-blocking)
+      activityLogService.logLogin(user._id, ipAddress, userAgent, 'FAILED', 'Employee account not active').catch(() => {});
       return res.status(403).json({ success: false, error: 'Employee account not active' });
     }
     const token = jwt.sign(
@@ -43,9 +56,17 @@ exports.login = async (req, res) => {
       { expiresIn: '24h' }
     );
     console.log('login - Token generated for user:', user._id);
+    
+    // Log successful login (non-blocking - don't await)
+    activityLogService.logLogin(user._id, ipAddress, userAgent, 'SUCCESS').catch(() => {});
+    
     res.status(200).json({ success: true, token, user: { id: user._id, email: user.email, role: user.role, employeeId: user.employeeId, companyId: user.companyId } });
   } catch (error) {
     console.error('login - Error:', error);
+    // Log error (non-blocking)
+    if (user) {
+      activityLogService.logLogin(user._id, ipAddress, userAgent, 'FAILED', error.message).catch(() => {});
+    }
     res.status(400).json({ success: false, error: error.message });
   } finally {
     console.log('login - Execution completed');
@@ -160,20 +181,31 @@ exports.acceptInvitation = async (req, res) => {
 };
 
 exports.changePassword = async (req, res) => {
+  const ipAddress = activityLogService.extractIpAddress(req);
+  const userAgent = activityLogService.extractUserAgent(req);
+  
   try {
     const { oldPassword, newPassword } = req.body;
     console.log('changePassword - Request body:', { userId: req.user._id });
     const user = await User.findById(req.user._id).select('+password');
     if (!user || !await user.comparePassword(oldPassword)) {
       console.log('changePassword - Invalid old password for user:', req.user._id);
+      // Log failed password change (non-blocking)
+      activityLogService.logPasswordChange(req.user._id, ipAddress, userAgent, 'FAILED', 'Invalid old password').catch(() => {});
       return res.status(401).json({ success: false, error: 'Invalid old password' });
     }
     user.password = newPassword;
     await user.save();
     console.log('changePassword - Password changed for user:', user._id);
+    
+    // Log successful password change (non-blocking)
+    activityLogService.logPasswordChange(req.user._id, ipAddress, userAgent, 'SUCCESS').catch(() => {});
+    
     res.status(200).json({ success: true, message: 'Password changed successfully' });
   } catch (error) {
     console.error('changePassword - Error:', error);
+    // Log error (non-blocking)
+    activityLogService.logPasswordChange(req.user._id, ipAddress, userAgent, 'FAILED', error.message).catch(() => {});
     res.status(400).json({ success: false, error: error.message });
   } finally {
     console.log('changePassword - Execution completed');
@@ -193,7 +225,7 @@ exports.requestPasswordReset = async (req, res) => {
       return res.status(400).json({ success: false, error: 'User not found' });
     }
     const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = moment().add(1, 'hour').toDate();
+    const expiresAt = moment().add(7, 'days').toDate();
 
     const passwordReset = new PasswordReset({
       userId: user._id,
@@ -208,7 +240,7 @@ exports.requestPasswordReset = async (req, res) => {
         from: process.env.ZOHO_EMAIL,
         to: user.email,
         subject: 'HRMS Password Reset',
-        html: `You have requested a password reset. Please reset your password: <a href="${process.env.FRONTEND_URL}/reset-password?token=${token}">Reset Password</a><br>This link expires in 1 hour.`
+        html: `You have requested a password reset. Please reset your password: <a href="${process.env.FRONTEND_URL}/reset-password?token=${token}">Reset Password</a><br>This link expires in 7 days.`
       });
       console.log('requestPasswordReset - Email sent to:', user.email);
       res.status(200).json({ success: true, message: 'Password reset link sent' });

@@ -5,6 +5,7 @@ const LeavePolicy = require('../models/leavePolicy');
 const EmployeesAttendance = require('../models/employeesAttendance');
 const Employee = require('../models/employee');
 const moment = require('moment-timezone');
+const activityLogService = require('../services/activityLogService');
 
 exports.createLeaveRequest = async (req, res) => {
   try {
@@ -147,8 +148,54 @@ exports.createLeaveRequest = async (req, res) => {
     await leaveRequest.save();
     console.log(`✅ Created leave request: employeeId: ${req.user.employeeId}, startDate: ${start.toISOString()}, endDate: ${end.toISOString()}`);
     res.status(201).json({ success: true, data: leaveRequest });
+
+    // Log leave request creation (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logActivity({
+        userId: userInfo.userId,
+        employeeId: req.user.employeeId,
+        companyId: req.user.companyId,
+        action: 'CREATE_LEAVE_REQUEST',
+        entityType: 'Leave',
+        entityId: leaveRequest._id,
+        description: `Applied for ${type} leave from ${moment(start).format('YYYY-MM-DD')} to ${moment(end).format('YYYY-MM-DD')}${isHalfDayBool ? ' (Half Day)' : ''}`,
+        ipAddress,
+        userAgent,
+        metadata: {
+          leaveType: type,
+          startDate: start,
+          endDate: end,
+          isHalfDay: isHalfDayBool,
+          remarks: remarks || null
+        },
+        status: 'SUCCESS'
+      }).catch(() => {});
+    }
+
   } catch (error) {
     console.error(`❌ Error creating leave request: ${error.message}`);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'CREATE_LEAVE_REQUEST',
+        'Leave',
+        'Failed to create leave request',
+        error.message,
+        {
+          employeeId: req.user.employeeId,
+          companyId: req.user.companyId,
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
+    
     res.status(400).json({ success: false, error: error.message });
   }
 };
@@ -217,8 +264,54 @@ exports.approveLeaveRequest = async (req, res) => {
     }
 
     res.status(200).json({ success: true, data: leaveRequest });
+
+    // Log leave approval (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      const leaveEmployee = await Employee.findById(leaveRequest.employeeId).catch(() => null);
+      activityLogService.logActivity({
+        userId: userInfo.userId,
+        employeeId: req.user.employeeId,
+        companyId: leaveRequest.companyId,
+        action: 'APPROVE_LEAVE',
+        entityType: 'Leave',
+        entityId: leaveRequest._id,
+        description: `Approved ${leaveRequest.type} leave request for ${leaveEmployee?.fullName || leaveRequest.employeeId} from ${moment(leaveRequest.startDate).format('YYYY-MM-DD')} to ${moment(leaveRequest.endDate).format('YYYY-MM-DD')}`,
+        ipAddress,
+        userAgent,
+        metadata: {
+          leaveRequestId: leaveRequest._id,
+          employeeId: leaveRequest.employeeId,
+          leaveType: leaveRequest.type,
+          startDate: leaveRequest.startDate,
+          endDate: leaveRequest.endDate
+        },
+        status: 'SUCCESS'
+      }).catch(() => {});
+    }
+
   } catch (error) {
     console.error(`❌ Error approving leave request: ${error.message}`);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'APPROVE_LEAVE',
+        'Leave',
+        'Failed to approve leave request',
+        error.message,
+        {
+          entityId: req.params.id,
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
+    
     res.status(400).json({ success: false, error: error.message });
   }
 };
@@ -237,8 +330,54 @@ exports.denyLeaveRequest = async (req, res) => {
     await leaveRequest.save();
     console.log(`✅ Denied leave request: id: ${req.params.id}, employeeId: ${leaveRequest.employeeId}`);
     res.status(200).json({ success: true, data: leaveRequest });
+
+    // Log leave denial (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      const leaveEmployee = await Employee.findById(leaveRequest.employeeId).catch(() => null);
+      activityLogService.logActivity({
+        userId: userInfo.userId,
+        employeeId: req.user.employeeId,
+        companyId: leaveRequest.companyId,
+        action: 'REJECT_LEAVE',
+        entityType: 'Leave',
+        entityId: leaveRequest._id,
+        description: `Denied ${leaveRequest.type} leave request for ${leaveEmployee?.fullName || leaveRequest.employeeId} from ${moment(leaveRequest.startDate).format('YYYY-MM-DD')} to ${moment(leaveRequest.endDate).format('YYYY-MM-DD')}`,
+        ipAddress,
+        userAgent,
+        metadata: {
+          leaveRequestId: leaveRequest._id,
+          employeeId: leaveRequest.employeeId,
+          leaveType: leaveRequest.type,
+          startDate: leaveRequest.startDate,
+          endDate: leaveRequest.endDate
+        },
+        status: 'SUCCESS'
+      }).catch(() => {});
+    }
+
   } catch (error) {
     console.error(`❌ Error denying leave request: ${error.message}`);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'REJECT_LEAVE',
+        'Leave',
+        'Failed to deny leave request',
+        error.message,
+        {
+          entityId: req.params.id,
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
+    
     res.status(400).json({ success: false, error: error.message });
   }
 };

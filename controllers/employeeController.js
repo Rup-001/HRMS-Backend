@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Employee = require('../models/employee');
 const User = require('../models/user');
 const Invitation = require('../models/invitation');
@@ -10,6 +11,7 @@ const path = require('path');
 
 const zkService = require('../services/zktecoService');
 const leaveController = require('./leaveController');
+const activityLogService = require('../services/activityLogService');
 
 const transporter = nodemailer.createTransport({
   host: 'smtp.zoho.com',
@@ -241,8 +243,47 @@ exports.createEmployee = async (req, res) => {
 
     res.status(201).json({ success: true, data: employee });
 
+    // Log employee creation (non-blocking - don't await)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logCreate(
+        userInfo.userId,
+        'Employee',
+        employee._id,
+        `Created employee: ${employee.fullName} (${employee.newEmployeeCode})`,
+        {
+          employeeId: employee._id,
+          companyId: employee.companyId,
+          ipAddress,
+          userAgent,
+          metadata: {
+            employeeCode: employee.newEmployeeCode,
+            role: employee.role
+          }
+        }
+      ).catch(() => {}); // Never throw
+    }
+
   } catch (error) {
     console.error('createEmployee - Error:', error);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'CREATE_EMPLOYEE',
+        'Employee',
+        'Failed to create employee',
+        error.message,
+        {
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
 
     // ---------- CLEANUP ----------
     if (employee?._id) {
@@ -403,6 +444,9 @@ exports.updateEmployee = async (req, res) => {
       }
     }
 
+    // Store old data for logging (before update)
+    const oldEmployeeData = employee.toObject();
+    
     // ========== UPDATE EMPLOYEE ==========
     const updatedEmployee = await Employee.findByIdAndUpdate(
       req.params.id,
@@ -444,8 +488,46 @@ exports.updateEmployee = async (req, res) => {
 
     res.status(200).json({ success: true, data: updatedEmployee });
 
+    // Log employee update (non-blocking - don't await)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logUpdate(
+        userInfo.userId,
+        'Employee',
+        updatedEmployee._id,
+        `Updated employee: ${updatedEmployee.fullName} (${updatedEmployee.newEmployeeCode})`,
+        oldEmployeeData,
+        updatedEmployee.toObject(),
+        {
+          employeeId: updatedEmployee._id,
+          companyId: updatedEmployee.companyId,
+          ipAddress,
+          userAgent
+        }
+      ).catch(() => {}); // Never throw
+    }
+
   } catch (error) {
     console.error('updateEmployee - Error:', error);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'UPDATE_EMPLOYEE',
+        'Employee',
+        'Failed to update employee',
+        error.message,
+        {
+          entityId: req.params.id,
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
 
     // Cleanup uploaded files
     for (const filePath of Object.values(uploadedFiles)) {
@@ -477,8 +559,15 @@ exports.getEmployees = async (req, res) => {
       }
     }
 
-    if (req.query.department) {
-      query.department = req.query.department;
+    // Support both 'department' and 'departments' for backward compatibility
+    // Convert to ObjectId for proper MongoDB matching in aggregation
+    const departmentId = req.query.departments || req.query.department;
+    if (departmentId) {
+      if (mongoose.Types.ObjectId.isValid(departmentId)) {
+        query.department = new mongoose.Types.ObjectId(departmentId);
+      } else {
+        query.department = departmentId;
+      }
     }
 
     if (req.query.designation) {
