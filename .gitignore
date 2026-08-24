@@ -24,7 +24,6 @@ docker-compose.yml
 *.dockerignore
 
 # Editor files
-.vscode/
 .idea/
 .grok/
 *.suo
