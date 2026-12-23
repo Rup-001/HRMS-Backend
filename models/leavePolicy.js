@@ -1,4 +1,3 @@
-
 // // models/leavePolicy.js
 // const mongoose = require('mongoose');
 
@@ -25,13 +24,15 @@ const leavePolicySchema = new mongoose.Schema({
   year: { type: Number, required: true },
   casual: { type: Number, default: 10 },
   sick: { type: Number, default: 14 },
+  sickLeaveLimit: { type: Number, default: 14 },
   annual: { type: Number, default: 20 },
   maternity: { type: Number, default: 84 },
   festive: { type: Number, default: 11 }
-}, { 
+}, {
   timestamps: true,
-  // Optional: explicitly disable auto-indexing globally for this model
-  autoIndex: false  
+  autoIndex: false
 });
+
+leavePolicySchema.index({ companyId: 1, year: 1 }, { unique: true });
 
 module.exports = mongoose.models.LeavePolicy || mongoose.model('LeavePolicy', leavePolicySchema);

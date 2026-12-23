@@ -5,7 +5,7 @@ const moment = require('moment-timezone');
 const Employee = require('../models/employee');
 const HolidayCalendar = require('../models/holidayCalendar'); // Import HolidayCalendar model
 const LeaveRequest = require('../models/leaveRequest'); // Import LeaveRequest model
-
+const activityLogService = require('../services/activityLogService');
 
 exports.getAttendance = async (req, res) => {
   try {
@@ -335,69 +335,261 @@ exports.getAttendance = async (req, res) => {
   }
 };
 
+
 exports.getEmployeeAttendance = async (req, res) => {
-  console.log('🕵️‍♂️ [BACKEND] Received request for getEmployeeAttendance');
   try {
-    const { employeeId, startDate, endDate } = req.query;
-    console.log('🕵️‍♂️ [BACKEND] Request Query Params:', { employeeId, startDate, endDate });
+    let { startDate, endDate, employeeId } = req.query;
 
-    const query = {};
+    const now = timezone.now();
+    const defaultStart = now.clone().startOf('month').toDate();
+    const defaultEnd = now.clone().endOf('month').toDate();
 
-    // Filter by employee if provided
-    if (employeeId) {
-      query.employeeId = employeeId;
+    const start = startDate
+      ? timezone.parse(startDate).startOf('day').toDate()
+      : defaultStart;
+    const end = endDate
+      ? timezone.parse(endDate).endOf('day').toDate()
+      : defaultEnd;
+
+    if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+      return res.status(400).json({ success: false, error: 'Invalid date format' });
+    }
+    if (start > end) {
+      return res.status(400).json({ success: false, error: 'startDate must be before endDate' });
     }
 
-    // Build the date query
-    if (startDate || endDate) {
-      query.date = {};
-      if (startDate) {
-        query.date.$gte = moment.tz(startDate, 'Asia/Dhaka').startOf('day').toDate();
-      }
-      if (endDate) {
-        query.date.$lte = moment.tz(endDate, 'Asia/Dhaka').endOf('day').toDate();
-      }
-    } else {
-      // Default to current month if no dates are provided
-      console.log('🕵️‍♂️ [BACKEND] No dates provided, defaulting to current month.');
-      const now = moment.tz('Asia/Dhaka');
-      query.date = {
-        $gte: now.clone().startOf('month').toDate(),
-        $lte: now.clone().endOf('month').toDate()
-      };
-    }
+    const query = { date: { $gte: start, $lte: end } };
+    if (employeeId) query.employeeId = employeeId;
 
-    console.log('🕵️‍♂️ [BACKEND] Executing MongoDB query with:', JSON.stringify(query, null, 2));
-
-    const attendance = await EmployeesAttendance.find(query)
-      .populate('employeeId', 'newEmployeeCode fullName')
+    const attendanceRecords = await EmployeesAttendance.find(query)
+      .populate({
+        path: 'employeeId',
+        select: 'newEmployeeCode fullName deviceUserId shiftId',
+        populate: {
+          path: 'shiftId',
+          select: 'name startTime endTime gracePeriod overtimeThreshold workingHours'
+        }
+      })
       .sort({ date: -1 })
       .lean();
 
-    console.log(`🕵️‍♂️ [BACKEND] MongoDB returned ${attendance.length} records.`);
-
-    if (attendance.length === 0) {
-      console.log('🕵️‍♂️ [BACKEND] Returning empty data array as no records were found.');
-      return res.status(200).json({ success: true, data: [] });
+    // === FETCH ALL EMPLOYEES IF NO SPECIFIC employeeId ===
+    let allEmployees = [];
+    if (!employeeId) {
+      const Employee = require('../models/employee');
+      allEmployees = await Employee.find({})
+        .select('newEmployeeCode fullName deviceUserId shiftId')
+        .populate({
+          path: 'shiftId',
+          select: 'name startTime endTime gracePeriod overtimeThreshold workingHours'
+        })
+        .lean();
     }
 
-    const result = attendance.map(record => ({
-      ...record,
-      employeeId: record.employeeId?._id,
-      employeeCode: record.employeeId?.newEmployeeCode,
-      fullName: record.employeeId?.fullName,
-      date: moment(record.date).tz('Asia/Dhaka').format('YYYY-MM-DD'),
-      check_in: record.check_in ? moment(record.check_in).tz('Asia/Dhaka').format('YYYY-MM-DD HH:mm:ss') : null,
-      check_out: record.check_out ? moment(record.check_out).tz('Asia/Dhaka').format('YYYY-MM-DD HH:mm:ss') : null,
-      work_hours: record.work_hours != null ? Number(record.work_hours) : null,
-      overtimeHours: record.overtimeHours != null ? Number(record.overtimeHours) : 0,
-    }));
+    const dateMap = new Map();
+    let current = timezone.fromUTC(start).startOf('day');
+    const endMoment = timezone.fromUTC(end).endOf('day');
 
-    console.log(`🕵️‍♂️ [BACKEND] Sending ${result.length} processed records to frontend.`);
+    while (current.isSameOrBefore(endMoment, 'day')) {
+      dateMap.set(current.format('YYYY-MM-DD'), null);
+      current.add(1, 'day');
+    }
+
+    const timeToMinutes = (timeStr) => {
+      if (!timeStr) return null;
+      const [h, m] = timeStr.split(':').map(Number);
+      return h * 60 + m;
+    };
+
+    // Get minutes in app timezone
+    const dateToMinutes = (date) => {
+      if (!date) return null;
+      return timezone.fromUTC(date).hours() * 60 + timezone.fromUTC(date).minutes();
+    };
+
+    const formatMinutes = (mins) => {
+      if (!mins || mins <= 0) return '0 mins';
+      if (mins < 60) return `${mins} mins`;
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      return `${h}.${m.toString().padStart(2, '0')} hr`;
+    };
+
+    // === PROCESS EXISTING RECORDS ===
+    for (const rec of attendanceRecords) {
+      const emp = rec.employeeId;
+      if (!emp) continue;
+
+      const shift = emp.shiftId || {
+        name: 'No Shift',
+        startTime: '00:00',
+        endTime: '00:00',
+        gracePeriod: 0,
+        overtimeThreshold: 0,
+        workingHours: 0
+      };
+
+      const dateStr = moment(rec.date).tz('Asia/Dhaka').format('YYYY-MM-DD');
+
+      const shiftStart = timeToMinutes(shift.startTime);
+      const shiftEnd = timeToMinutes(shift.endTime);
+      const grace = shift.gracePeriod || 0;
+      const otThreshold = shift.overtimeThreshold || 0;
+      const expectedMins = shift.workingHours * 60;
+
+      const inMins = rec.check_in ? dateToMinutes(rec.check_in) : null;
+      const outMins = rec.check_out ? dateToMinutes(rec.check_out) : null;
+
+      let lateMins = 0;
+      let earlyMins = 0;
+      let otMins = 0;
+
+      if (inMins !== null && shiftStart !== null) {
+        const lateThreshold = shiftStart + grace;
+        if (inMins > lateThreshold) {
+          lateMins = inMins - shiftStart;
+        }
+      }
+
+      if (outMins !== null && shiftEnd !== null && outMins < shiftEnd) {
+        earlyMins = shiftEnd - outMins;
+      }
+
+      let workMins = 0;
+      if (inMins !== null && outMins !== null) {
+        workMins = outMins - inMins;
+        if (workMins <= 0) workMins += 24 * 60;
+      }
+
+      if (workMins > expectedMins + otThreshold) {
+        otMins = workMins - expectedMins;
+      }
+
+      dateMap.set(dateStr, {
+        employeeId: emp._id,
+        employeeCode: emp.newEmployeeCode,
+        fullName: emp.fullName,
+        deviceUserId: emp.deviceUserId,
+        date: dateStr,
+        // UTC ISO FORMAT — NO LOCAL CONVERSION
+        check_in: rec.check_in ? rec.check_in.toISOString() : null,
+        check_out: rec.check_out ? rec.check_out.toISOString() : null,
+        work_hours: rec.work_hours ? Number(rec.work_hours.toFixed(2)) : 0,
+        status: rec.status || 'Present',
+        leave_type: rec.leave_type,
+        isLate: lateMins > 0,
+        lateBy: formatMinutes(lateMins),
+        isEarlyDeparture: earlyMins > 0,
+        earlyDepartureBy: formatMinutes(earlyMins),
+        isOvertime: otMins > 0,
+        overtimeHours: formatMinutes(otMins),
+        shift: {
+          name: shift.name,
+          startTime: shift.startTime,
+          endTime: shift.endTime,
+          workingHours: shift.workingHours,
+          gracePeriod: shift.gracePeriod,
+          overtimeThreshold: shift.overtimeThreshold
+        }
+      });
+    }
+
+    // === FILL MISSING DATES ===
+    const result = [];
+
+    for (const [date, record] of dateMap) {
+      if (record) {
+        result.push(record);
+        continue;
+      }
+
+      // === CASE 1: Specific Employee ===
+      if (employeeId) {
+        let emp = attendanceRecords[0]?.employeeId;
+        if (!emp) {
+          const Employee = require('../models/employee');
+          emp = await Employee.findById(employeeId)
+            .select('newEmployeeCode fullName deviceUserId shiftId')
+            .populate({
+              path: 'shiftId',
+              select: 'name startTime endTime gracePeriod overtimeThreshold workingHours'
+            })
+            .lean();
+        }
+        if (emp) {
+          const shift = emp.shiftId || {
+            name: 'No Shift',
+            startTime: '00:00',
+            endTime: '00:00',
+            workingHours: 0
+          };
+          result.push({
+            employeeId: emp._id,
+            employeeCode: emp.newEmployeeCode,
+            fullName: emp.fullName,
+            deviceUserId: emp.deviceUserId,
+            date,
+            check_in: null,
+            check_out: null,
+            work_hours: 0,
+            status: 'Absent',
+            leave_type: null,
+            isLate: false,
+            lateBy: '0 mins',
+            isEarlyDeparture: false,
+            earlyDepartureBy: '0 mins',
+            isOvertime: false,
+            overtimeHours: '0 mins',
+            shift: {
+              name: shift.name,
+              startTime: shift.startTime,
+              endTime: shift.endTime,
+              workingHours: shift.workingHours
+            }
+          });
+        }
+      }
+
+      // === CASE 2: All Employees ===
+      else {
+        for (const emp of allEmployees) {
+          const shift = emp.shiftId || {
+            name: 'No Shift',
+            startTime: '00:00',
+            endTime: '00:00',
+            workingHours: 0
+          };
+          result.push({
+            employeeId: emp._id,
+            employeeCode: emp.newEmployeeCode,
+            fullName: emp.fullName,
+            deviceUserId: emp.deviceUserId,
+            date,
+            check_in: null,
+            check_out: null,
+            work_hours: 0,
+            status: 'Absent',
+            leave_type: null,
+            isLate: false,
+            lateBy: '0 mins',
+            isEarlyDeparture: false,
+            earlyDepartureBy: '0 mins',
+            isOvertime: false,
+            overtimeHours: '0 mins',
+            shift: {
+              name: shift.name,
+              startTime: shift.startTime,
+              endTime: shift.endTime,
+              workingHours: shift.workingHours
+            }
+          });
+        }
+      }
+    }
+
     res.status(200).json({ success: true, data: result });
-
   } catch (error) {
-    console.error('🕵️‍♂️ [BACKEND] !! ERROR !! in getEmployeeAttendance:', error);
+    console.error('Error in getEmployeeAttendance:', error);
     res.status(500).json({ success: false, error: error.message });
   }
 };
@@ -414,9 +606,12 @@ exports.createAdjustmentRequest = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Employee not found' });
     }
 
-    // const targetDate = moment.utc(attendanceDate, 'YYYY-MM-DD').startOf('day').toDate();
-    const targetDate = moment.tz(attendanceDate, 'YYYY-MM-DD', 'Asia/Dhaka').startOf('day').toDate();
+    // Manager is optional for Super Admin, required for others
+    if (req.user.role !== 'Super Admin' && !employee.managerId) {
+      return res.status(400).json({ success: false, error: 'Employee does not have an assigned manager for approval' });
+    }
 
+    const targetDate = timezone.parse(attendanceDate).startOf('day').toDate();
 
     const existingRequest = await AttendanceAdjustmentRequest.findOne({
       employeeId: employee._id,
@@ -441,18 +636,61 @@ exports.createAdjustmentRequest = async (req, res) => {
       attendanceDate: targetDate,
       originalCheckIn,
       originalCheckOut,
-      // proposedCheckIn: proposedCheckIn ? moment.utc(proposedCheckIn).toDate() : null,
-      // proposedCheckOut: proposedCheckOut ? moment.utc(proposedCheckOut).toDate() : null,
-      proposedCheckIn: proposedCheckIn ? moment.tz(proposedCheckIn, 'YYYY-MM-DD HH:mm:ss', 'Asia/Dhaka').toDate() : null,
-      proposedCheckOut: proposedCheckOut ? moment.tz(proposedCheckOut, 'YYYY-MM-DD HH:mm:ss', 'Asia/Dhaka').toDate() : null,
+      proposedCheckIn: proposedCheckIn ? timezone.parse(proposedCheckIn).toDate() : null,
+      proposedCheckOut: proposedCheckOut ? timezone.parse(proposedCheckOut).toDate() : null,
       reason,
       managerApproverId: employee.managerId,
     });
 
     await newRequest.save();
     res.status(201).json({ success: true, data: newRequest });
+
+    // Log adjustment request creation (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logActivity({
+        userId: userInfo.userId,
+        employeeId: req.user.employeeId,
+        companyId: req.user.companyId,
+        action: 'ADJUST_ATTENDANCE',
+        entityType: 'Attendance',
+        entityId: newRequest._id,
+        description: `Applied for attendance adjustment on ${timezone.formatDate(targetDate)}`,
+        ipAddress,
+        userAgent,
+        metadata: {
+          attendanceDate: targetDate,
+          originalCheckIn: originalCheckIn,
+          originalCheckOut: originalCheckOut,
+          proposedCheckIn: proposedCheckIn,
+          proposedCheckOut: proposedCheckOut,
+          reason: reason
+        },
+        status: 'SUCCESS'
+      }).catch(() => {});
+    }
+
   } catch (error) {
     console.error(`❌ Error creating attendance adjustment request: ${error.message}`);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'ADJUST_ATTENDANCE',
+        'Attendance',
+        'Failed to create attendance adjustment request',
+        error.message,
+        {
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
+    
     res.status(400).json({ success: false, error: error.message });
   }
 };
@@ -483,88 +721,195 @@ exports.managerReviewAdjustment = async (req, res) => {
       return res.status(400).json({ success: false, error: `Request already ${request.status}` });
     }
 
-    request.status = (status === 'approved') ? 'approved' : 'denied_by_manager';
+    request.status = (status === 'approved') ? 'pending_hr_approval' : 'denied_by_manager';
     request.managerApprovalDate = new Date();
     request.managerComment = managerComment;
     // For HR Approver: find an HR manager in the company
-    // if (status === 'approved') {
-    //   // const hrManager = await Employee.findOne({ companyId: req.user.companyId, role: 'HR Manager' });
-    //   const hrManager = await Employee.findOne({  role: 'HR Manager' });
-    //   if (hrManager) {
-    //     request.hrApproverId = hrManager._id;
-    //   } else {
-    //     // Fallback if no specific HR Manager is found, potentially needs a Super Admin
-    //     const superAdmin = await Employee.findOne({ role: 'Super Admin' });
-    //     if (superAdmin) request.hrApproverId = superAdmin._id;
-    //     else console.warn('⚠️ No HR Manager or Super Admin found for HR approval process.');
-    //   }
-    // }
+    if (status === 'approved') {
+      // const hrManager = await Employee.findOne({ companyId: req.user.companyId, role: 'HR Manager' });
+      const hrManager = await Employee.findOne({  role: 'HR Manager' });
+      if (hrManager) {
+        request.hrApproverId = hrManager._id;
+      } else {
+        // Fallback if no specific HR Manager is found, potentially needs a Super Admin
+        const superAdmin = await Employee.findOne({ role: 'Super Admin' });
+        if (superAdmin) request.hrApproverId = superAdmin._id;
+        else console.warn('⚠️ No HR Manager or Super Admin found for HR approval process.');
+      }
+    }
 
     await request.save();
     res.status(200).json({ success: true, data: request });
+
+    // Log manager review (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      const adjustmentEmployee = await Employee.findById(request.employeeId).catch(() => null);
+      const action = status === 'approved' ? 'APPROVE_ATTENDANCE_ADJUSTMENT' : 'REJECT_ATTENDANCE_ADJUSTMENT';
+      const description = status === 'approved'
+        ? `Manager approved attendance adjustment for ${adjustmentEmployee?.fullName || request.employeeId} on ${timezone.formatDate(request.attendanceDate)}`
+        : `Manager denied attendance adjustment for ${adjustmentEmployee?.fullName || request.employeeId} on ${timezone.formatDate(request.attendanceDate)}`;
+      
+      activityLogService.logActivity({
+        userId: userInfo.userId,
+        employeeId: req.user.employeeId,
+        companyId: request.companyId,
+        action: action,
+        entityType: 'Attendance',
+        entityId: request._id,
+        description: description,
+        ipAddress,
+        userAgent,
+        metadata: {
+          requestId: request._id,
+          employeeId: request.employeeId,
+          attendanceDate: request.attendanceDate,
+          status: request.status,
+          managerComment: managerComment || null
+        },
+        status: 'SUCCESS'
+      }).catch(() => {});
+    }
+
   } catch (error) {
     console.error(`❌ Error reviewing adjustment request by manager: ${error.message}`);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'MANAGER_REVIEW_ADJUSTMENT',
+        'Attendance',
+        'Failed to review attendance adjustment',
+        error.message,
+        {
+          entityId: req.params.id,
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
+    
     res.status(400).json({ success: false, error: error.message });
   }
 };
 
-// exports.hrReviewAdjustment = async (req, res) => {
-//   try {
-//     const { id } = req.params; // Request ID
-//     const { status, hrComment } = req.body; // 'approved' or 'denied_by_hr'
+exports.hrReviewAdjustment = async (req, res) => {
+  try {
+    const { id } = req.params; // Request ID
+    const { status, hrComment } = req.body; // 'approved' or 'denied_by_hr'
 
-//     if (!['approved', 'denied_by_hr'].includes(status)) {
-//       return res.status(400).json({ success: false, error: 'Invalid status for HR review' });
-//     }
+    if (!['approved', 'denied_by_hr'].includes(status)) {
+      return res.status(400).json({ success: false, error: 'Invalid status for HR review' });
+    }
 
-//     const request = await AttendanceAdjustmentRequest.findById(id);
-//     if (!request) {
-//       return res.status(404).json({ success: false, error: 'Adjustment request not found' });
-//     }
+    const request = await AttendanceAdjustmentRequest.findById(id);
+    if (!request) {
+      return res.status(404).json({ success: false, error: 'Adjustment request not found' });
+    }
 
-//     // Ensure HR user is authorized (either the assigned HR, or any HR if hrApproverId is general)
-//     // For simplicity, for now, any HR Manager in the company can approve/deny if hrApproverId isn't set
-//     const isAuthorizedHR = (request.hrApproverId && request.hrApproverId.toString() === req.user.employeeId.toString()) ||
-//                            req.user.role === 'HR Manager' || req.user.role === 'Super Admin' || req.user.role === 'Company Admin';
+    // Ensure HR user is authorized (either the assigned HR, or any HR if hrApproverId is general)
+    // For simplicity, for now, any HR Manager in the company can approve/deny if hrApproverId isn't set
+    const isAuthorizedHR = (request.hrApproverId && request.hrApproverId.toString() === req.user.employeeId.toString()) ||
+                           req.user.role === 'HR Manager' || req.user.role === 'Super Admin' || req.user.role === 'Company Admin';
     
-//     if (!isAuthorizedHR) {
-//       return res.status(403).json({ success: false, error: 'You are not authorized to review this request' });
-//     }
-//     if (request.status !== 'pending_hr_approval') {
-//       return res.status(400).json({ success: false, error: `Request already ${request.status}` });
-//     }
+    if (!isAuthorizedHR) {
+      return res.status(403).json({ success: false, error: 'You are not authorized to review this request' });
+    }
+    if (request.status !== 'pending_hr_approval') {
+      return res.status(400).json({ success: false, error: `Request already ${request.status}` });
+    }
 
-//     request.status = status;
-//     request.hrApprovalDate = new Date();
-//     request.hrComment = hrComment;
+    request.status = status;
+    request.hrApprovalDate = new Date();
+    request.hrComment = hrComment;
 
-//     if (status === 'approved') {
-//       // Update the actual EmployeesAttendance record
-//       const attendance = await EmployeesAttendance.findOneAndUpdate(
-//         { employeeId: request.employeeId, date: request.attendanceDate },
-//         { 
-//           $set: {
-//             check_in: request.proposedCheckIn,
-//             check_out: request.proposedCheckOut,
-//             // Recalculate work_hours if both are present
-//             work_hours: (request.proposedCheckIn && request.proposedCheckOut)
-//                           ? (moment(request.proposedCheckOut).diff(moment(request.proposedCheckIn), 'minutes') / 60) 
-//                           : 0,
-//             status: (request.proposedCheckIn || request.proposedCheckOut) ? 'Present' : 'Absent', // Assuming any check-in implies present
-//           }
-//         },
-//         { upsert: true, new: true }
-//       );
-//       console.log(`✅ Attendance record updated for employee ${request.employeeId} on ${moment(request.attendanceDate).format('YYYY-MM-DD')}`);
-//     }
+    if (status === 'approved') {
+      // Update the actual EmployeesAttendance record
+      let workHours = 0;
+      if (request.proposedCheckIn && request.proposedCheckOut) {
+        const checkInMoment = timezone.fromUTC(request.proposedCheckIn);
+        const checkOutMoment = timezone.fromUTC(request.proposedCheckOut);
+        const workMinutes = checkOutMoment.diff(checkInMoment, 'minutes');
+        workHours = Number((workMinutes / 60).toFixed(2));
+      }
+      
+      const attendance = await EmployeesAttendance.findOneAndUpdate(
+        { employeeId: request.employeeId, date: request.attendanceDate },
+        { 
+          $set: {
+            check_in: request.proposedCheckIn,
+            check_out: request.proposedCheckOut,
+            work_hours: workHours,
+            status: (request.proposedCheckIn || request.proposedCheckOut) ? 'Present' : 'Absent',
+          }
+        },
+        { upsert: true, new: true }
+      );
+      console.log(`✅ Attendance record updated for employee ${request.employeeId} on ${timezone.formatDate(request.attendanceDate)}`);
+    }
 
-//     await request.save();
-//     res.status(200).json({ success: true, data: request });
-//   } catch (error) {
-//     console.error(`❌ Error reviewing adjustment request by HR: ${error.message}`);
-//     res.status(400).json({ success: false, error: error.message });
-//   }
-// };
+    await request.save();
+    res.status(200).json({ success: true, data: request });
+
+    // Log HR review (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    const ipAddress = activityLogService.extractIpAddress(req);
+    const userAgent = activityLogService.extractUserAgent(req);
+    if (userInfo && userInfo.userId) {
+      const adjustmentEmployee = await Employee.findById(request.employeeId).catch(() => null);
+      const action = status === 'approved' ? 'APPROVE_ATTENDANCE_ADJUSTMENT' : 'REJECT_ATTENDANCE_ADJUSTMENT';
+      const description = status === 'approved'
+        ? `HR approved attendance adjustment for ${adjustmentEmployee?.fullName || request.employeeId} on ${timezone.formatDate(request.attendanceDate)}`
+        : `HR denied attendance adjustment for ${adjustmentEmployee?.fullName || request.employeeId} on ${timezone.formatDate(request.attendanceDate)}`;
+      
+      activityLogService.logActivity({
+        userId: userInfo.userId,
+        employeeId: req.user.employeeId,
+        companyId: request.companyId,
+        action: action,
+        entityType: 'Attendance',
+        entityId: request._id,
+        description: description,
+        ipAddress,
+        userAgent,
+        metadata: {
+          requestId: request._id,
+          employeeId: request.employeeId,
+          attendanceDate: request.attendanceDate,
+          status: request.status,
+          hrComment: hrComment || null
+        },
+        status: 'SUCCESS'
+      }).catch(() => {});
+    }
+
+  } catch (error) {
+    console.error(`❌ Error reviewing adjustment request by HR: ${error.message}`);
+    
+    // Log error (non-blocking)
+    const userInfo = activityLogService.extractUserInfo(req);
+    if (userInfo && userInfo.userId) {
+      activityLogService.logError(
+        userInfo.userId,
+        'HR_REVIEW_ADJUSTMENT',
+        'Attendance',
+        'Failed to review attendance adjustment',
+        error.message,
+        {
+          entityId: req.params.id,
+          ipAddress: activityLogService.extractIpAddress(req),
+          userAgent: activityLogService.extractUserAgent(req)
+        }
+      ).catch(() => {});
+    }
+    
+    res.status(400).json({ success: false, error: error.message });
+  }
+};
 
 exports.getAdjustmentRequests = async (req, res) => {
   try {
@@ -574,16 +919,17 @@ exports.getAdjustmentRequests = async (req, res) => {
       query.employeeId = req.user.employeeId;
     } else if (req.user.role === 'Manager') {
       query.managerApproverId = req.user.employeeId;
-      // Managers can see all requests where they are the approver, regardless of status
+      query.status = 'pending_manager_approval'; // Managers only see their pending approvals
     } else if (req.user.role === 'HR Manager') {
-      // HR Managers can see all requests
+      query.status = 'pending_hr_approval'; // HR Managers only see requests pending HR approval
     } else if (req.user.role === 'Super Admin') {
       delete query.companyId; // Super Admin sees all across all companies
     }
 
     const requests = await AttendanceAdjustmentRequest.find(query)
       .populate('employeeId', 'fullName newEmployeeCode')
-      .populate('managerApproverId', 'fullName');
+      .populate('managerApproverId', 'fullName')
+      .populate('hrApproverId', 'fullName');
 
     res.status(200).json({ success: true, data: requests });
   } catch (error) {

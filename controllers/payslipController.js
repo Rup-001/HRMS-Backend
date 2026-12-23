@@ -53,17 +53,27 @@ exports.generatePayslip = async (req, res) => {
 exports.getPayslips = async (req, res) => {
   try {
     const { employeeId, month } = req.query;
-    const query = req.user.role === 'Employee' ? { employeeId: req.user.employeeId, companyId: req.user.companyId } : 
-                 req.user.role === 'Manager' ? { companyId: req.user.companyId } : {};
-    if (employeeId) {
+
+    if (!req.user.companyId && req.user.role !== 'Super Admin') {
+      return res.status(403).json({ success: false, error: 'User is not associated with a company' });
+    }
+
+    const query = req.user.role === 'Super Admin'
+      ? {}
+      : { companyId: req.user.companyId };
+
+    if (req.user.role === 'Employee') {
+      query.employeeId = req.user.employeeId;
+    } else if (employeeId) {
       query.employeeId = employeeId;
-      if (req.user.role === 'Employee' && req.user.employeeId.toString() !== employeeId) {
-        return res.status(403).json({ success: false, error: 'Access denied' });
-      }
     }
-    if (month) {
-      query.month = month;
+
+    if (req.user.role === 'Employee' && employeeId && req.user.employeeId.toString() !== employeeId) {
+      return res.status(403).json({ success: false, error: 'Access denied' });
     }
+
+    if (month) query.month = month;
+
     const payslips = await Payslip.find(query).populate('employeeId', 'fullName newEmployeeCode');
     res.status(200).json({ success: true, data: payslips });
   } catch (error) {
