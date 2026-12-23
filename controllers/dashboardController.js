@@ -12,9 +12,14 @@ exports.getEmployeeDashboard = async (req, res) => {
     //   return res.status(403).json({ success: false, error: 'Access restricted to Employee role' });
     // }
 
-    const employee = await Employee.findOne({ _id: employeeId, companyId }).select(
-      'fullName newEmployeeCode designation assignedDepartment joiningDate email personalPhoneNumber'
-    );
+    if (!employeeId) {
+      return res.status(200).json({ success: true, data: null, message: 'No employee profile is linked to this account' });
+    }
+
+    const employee = await Employee.findOne({ _id: employeeId, companyId })
+      .select('fullName newEmployeeCode designation department joiningDate email personalPhoneNumber')
+      .populate('department', 'name');
+
     if (!employee) {
       return res.status(404).json({ success: false, error: 'Employee not found' });
     }
@@ -42,7 +47,7 @@ exports.getEmployeeDashboard = async (req, res) => {
     const holidayCalendar = await HolidayCalendar.findOne({ companyId, year: currentYear });
 
     const upcomingHolidays = holidayCalendar ? holidayCalendar.holidays.filter(h => {
-      const holidayDate = moment(h.date);
+      const holidayDate = moment(h.startDate);
       return holidayDate.isBetween(moment().startOf('day'), moment().add(30, 'days').endOf('day'));
     }) : [];
 
@@ -51,7 +56,7 @@ exports.getEmployeeDashboard = async (req, res) => {
         fullName: employee.fullName,
         employeeCode: employee.newEmployeeCode,
         designation: employee.designation,
-        department: employee.assignedDepartment,
+        department: employee.department ? employee.department.name : null,
         joiningDate: moment(employee.joiningDate).format('YYYY-MM-DD'),
         email: employee.email,
         phone: employee.personalPhoneNumber
@@ -78,7 +83,7 @@ exports.getEmployeeDashboard = async (req, res) => {
         isHalfDay: l.isHalfDay
       })),
       holidays: upcomingHolidays.map(h => ({
-        date: moment(h.date).format('YYYY-MM-DD'),
+        date: moment(h.startDate).format('YYYY-MM-DD'),
         name: h.name,
         type: h.type
       }))
@@ -95,20 +100,31 @@ exports.getDashboardStats = async (req, res) => {
   try {
     const today = moment().tz('Asia/Dhaka').startOf('day');
 
-    const totalEmployees = await Employee.countDocuments();
+    const companyFilter = req.user.role === 'Super Admin'
+      ? {}
+      : { companyId: req.user.companyId };
+
+    if (!req.user.companyId && req.user.role !== 'Super Admin') {
+      return res.status(403).json({ success: false, error: 'User is not associated with a company' });
+    }
+
+    const totalEmployees = await Employee.countDocuments(companyFilter);
 
     const absentToday = await EmployeesAttendance.countDocuments({
+      ...companyFilter,
       date: today.toDate(),
       status: 'Absent'
     });
 
     const remoteToday = await EmployeesAttendance.countDocuments({
+      ...companyFilter,
       date: today.toDate(),
       status: 'Remote'
     });
 
     const leaveToday = await LeaveRequest.countDocuments({
-      status: 'Approved',
+      ...companyFilter,
+      status: 'approved',
       startDate: { $lte: today.toDate() },
       endDate: { $gte: today.toDate() }
     });

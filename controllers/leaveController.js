@@ -1,4 +1,3 @@
-
 const LeaveRequest = require('../models/leaveRequest');
 const LeaveEntitlement = require('../models/leaveEntitlement');
 const LeavePolicy = require('../models/leavePolicy');
@@ -30,27 +29,40 @@ exports.createLeaveRequest = async (req, res) => {
       return res.status(400).json({ success: false, error: 'startDate must be before or equal to endDate' });
     }
     if (type === 'annual') {
-  const currentYear = moment(start).year();
-  const entitlement = await LeaveEntitlement.findOne({ employeeId: req.user.employeeId, year: currentYear });
-  const casualBalance = (entitlement?.casual || 0) - taken.casual;
+      const currentYear = moment(start).year();
+      const entitlement = await LeaveEntitlement.findOne({ employeeId: req.user.employeeId, year: currentYear });
 
-  if (casualBalance > 0) {
-    return res.status(400).json({
-      success: false,
-      error: 'You must exhaust your Casual Leave balance before applying for Annual Leave.'
-    });
-  }
-}
+      const casualLeaves = await LeaveRequest.find({
+        employeeId: req.user.employeeId,
+        status: { $in: ['approved', 'pending'] },
+        type: 'casual',
+        $expr: { $eq: [{ $year: '$startDate' }, currentYear] }
+      });
 
-    // Check for existing leave requests in the date range
+      const takenCasual = casualLeaves.reduce((total, leave) => {
+        return total + (leave.isHalfDay ? 0.5 : moment(leave.endDate).diff(moment(leave.startDate), 'days') + 1);
+      }, 0);
+
+      const casualBalance = (entitlement?.casual || 0) - takenCasual;
+
+      if (casualBalance > 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'You must exhaust your Casual Leave balance before applying for Annual Leave.'
+        });
+      }
+    }
+
+    // Check for existing leave requests in the date range that are not denied
     const existingLeave = await LeaveRequest.findOne({
       employeeId: req.user.employeeId,
+      status: { $ne: 'denied' }, // Exclude denied requests
       $or: [
         { startDate: { $lte: end }, endDate: { $gte: start } }
       ]
     });
     if (existingLeave) {
-      return res.status(400).json({ success: false, error: 'Leave request already exists for the specified date range' });
+      return res.status(400).json({ success: false, error: 'A non-denied leave request already exists for the specified date range.' });
     }
 
     // Check for weekend or holiday in EmployeesAttendance

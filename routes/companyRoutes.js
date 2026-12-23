@@ -1,12 +1,11 @@
 const express = require('express');
 const router = express.Router();
 const companyController = require('../controllers/companyController');
-// const passport = require('passport');
-const { uploadCompanyLogo } = require('../middleware/upload');
+const { restrictTo } = require('../middleware/auth');
 
 router.post(
   '/',
-//   uploadCompanyLogo,
+  restrictTo('Super Admin'),
   companyController.createCompany
 );
 

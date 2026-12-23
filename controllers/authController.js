@@ -10,6 +10,10 @@ const moment = require('moment-timezone');
 const crypto = require('crypto');
 const activityLogService = require('../services/activityLogService');
 
+if (!process.env.JWT_SECRET) {
+  throw new Error('JWT_SECRET is required');
+}
+
 const transporter = nodemailer.createTransport({
   host: 'smtp.zoho.com',
   port: 465,
@@ -52,7 +56,7 @@ exports.login = async (req, res) => {
     }
     const token = jwt.sign(
       { id: user._id, email: user.email, role: user.role, employeeId: user.employeeId, companyId: user.companyId , passportSizePhoto: user.passportSizePhoto },
-      process.env.JWT_SECRET || 'your_jwt_secret',
+      process.env.JWT_SECRET,
       { expiresIn: '24h' }
     );
     console.log('login - Token generated for user:', user._id);
@@ -167,7 +171,7 @@ exports.acceptInvitation = async (req, res) => {
 
     const tokenJwt = jwt.sign(
       { id: user._id, email: user.email, role: user.role, employeeId: user.employeeId, companyId: user.companyId },
-      process.env.JWT_SECRET || 'your_jwt_secret',
+      process.env.JWT_SECRET,
       { expiresIn: '1h' }
     );
     res.status(200).json({ success: true, token: tokenJwt });
@@ -461,7 +465,7 @@ exports.initialSetup = async (req, res) => {
     // 6. Generate token for the new Super Admin
     const token = jwt.sign(
       { id: user._id, email: user.email, role: user.role, employeeId: user.employeeId /*, companyId: user.companyId*/ },
-      process.env.JWT_SECRET || 'your_jwt_secret',
+      process.env.JWT_SECRET,
       { expiresIn: '24h' }
     );
 

@@ -8,6 +8,9 @@ uploads/
 docs/
 
 # Environment variables
+.env
+.env.*
+!.env.example
 
 # Logs
 logs/
@@ -31,6 +34,7 @@ docker-compose.yml
 *.njsproj
 *.sln
 *.swp
+.vscode/
 
 # OS-specific files
 .DS_Store

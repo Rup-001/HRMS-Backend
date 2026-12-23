@@ -3,23 +3,25 @@ const JwtStrategy = require('passport-jwt').Strategy;
 const ExtractJwt = require('passport-jwt').ExtractJwt;
 const User = require('../models/user');
 
+const jwtSecret = process.env.JWT_SECRET;
+
+if (!jwtSecret) {
+  throw new Error('JWT_SECRET is required');
+}
+
 const opts = {
   jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
-  secretOrKey: process.env.JWT_SECRET || 'your_jwt_secret'
+  secretOrKey: jwtSecret
 };
 
-passport.use(new JwtStrategy(opts, async (jwt_payload, done) => {
-  console.log('JWT Payload:', jwt_payload);
+passport.use(new JwtStrategy(opts, async (jwtPayload, done) => {
   try {
-    const user = await User.findById(jwt_payload.id).select('email role employeeId companyId isActive');
-    console.log('User found:', user);
+    const user = await User.findById(jwtPayload.id).select('email role employeeId companyId isActive');
     if (user && user.isActive) {
       return done(null, user);
     }
-    console.log('Authentication failed: User not found or inactive');
     return done(null, false);
   } catch (error) {
-    console.log('Passport error:', error);
     return done(error, false);
   }
 }));
@@ -39,5 +41,5 @@ const restrictTo = (...roles) => {
 module.exports = {
   initialize: () => passport.initialize(),
   authenticate: (strategy, options) => passport.authenticate(strategy, options),
-  restrictTo: restrictTo
+  restrictTo
 };
